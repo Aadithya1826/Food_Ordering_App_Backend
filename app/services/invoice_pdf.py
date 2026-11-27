@@ -1,13 +1,144 @@
 import os
 import io
 import datetime
-from reportlab.lib.pagesizes import portrait
-from reportlab.lib import colors
-from reportlab.pdfgen import canvas
-from reportlab.graphics.shapes import Drawing, Rect, String, Line
-from reportlab.graphics.barcode import qr
+import logging
+
+logger = logging.getLogger(__name__)
+
+try:
+    from reportlab.lib.pagesizes import portrait
+    from reportlab.lib import colors
+    from reportlab.pdfgen import canvas
+    from reportlab.graphics.shapes import Drawing, Rect, String, Line
+    try:
+        from reportlab.graphics.barcode import qr
+        HAS_QR = True
+    except ImportError:
+        HAS_QR = False
+    HAS_REPORTLAB = True
+except ImportError:
+    HAS_REPORTLAB = False
+    HAS_QR = False
+    logger.warning("ReportLab is not installed; using pure-Python PDF generator fallback.")
+
+
+def _generate_pure_python_invoice_pdf(order_data: dict, output_path: str = None) -> bytes:
+    """
+    Zero-dependency pure-Python PDF generator that produces a valid PDF-1.4 tax invoice
+    even if ReportLab is not installed on the server.
+    """
+    rest_name = (order_data.get('restaurant_name') or 'DATA UDIPI').upper()
+    bill_no = str(order_data.get('bill_no') or order_data.get('order_id') or 'BILL')
+    table_no = str(order_data.get('table_number') or 'Dine-In')
+    cust_phone = str(order_data.get('customer_phone') or '')
+    cust_name = str(order_data.get('customer_name') or 'Customer')
+    total_amount = float(order_data.get('total_amount') or 0.0)
+    subtotal = float(order_data.get('subtotal') or total_amount)
+    discount = float(order_data.get('discount') or 0.0)
+    payment_method = str(order_data.get('payment_method') or 'Cash').upper()
+    date_str = str(order_data.get('date_str') or datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+    items = order_data.get('items') or [{'name': 'Dine-In Order', 'quantity': 1, 'price': total_amount}]
+
+    lines = [
+        "========================================",
+        f"        {rest_name} - TAX INVOICE",
+        "         40 YEARS OF EXCELLENCE",
+        "  MGR Nagar, Nesapakkam, Chennai - 600078",
+        "          GSTIN: 29AAACT1836J1ZC",
+        "========================================",
+        f"Invoice No : {bill_no}",
+        f"Date       : {date_str}",
+        f"Table      : {table_no}",
+        f"Customer   : {cust_name} ({cust_phone})",
+        "----------------------------------------",
+        "ITEMS ORDERED:",
+    ]
+    for it in items:
+        name = str(it.get('name') or 'Item')
+        qty = it.get('quantity') or 1
+        price = float(it.get('price') or 0.0)
+        lines.append(f"  {qty}x {name[:24]:<24} Rs {price * qty:>7.2f}")
+
+    lines.extend([
+        "----------------------------------------",
+        f"Gross Total     : Rs {subtotal:.2f}",
+        f"Discount        : Rs {discount:.2f}",
+        f"TOTAL AMOUNT    : Rs {total_amount:.2f}",
+        "----------------------------------------",
+        f"Payment Mode    : {payment_method} (PAID)",
+        "========================================",
+        "   Thank you for dining with us!",
+        "     Please visit DATA UDIPI again.",
+        "========================================",
+    ])
+
+    stream_content = "BT\n/F1 10 Tf\n40 760 Td\n15 TL\n"
+    for l in lines:
+        clean = l.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
+        stream_content += f"({clean}) Tj T*\n"
+    stream_content += "ET\n"
+    stream_bytes = stream_content.encode("latin1", errors="replace")
+
+    pdf = bytearray()
+    pdf.extend(b"%PDF-1.4\n")
+    offsets = []
+
+    # 1: Catalog
+    offsets.append(len(pdf))
+    pdf.extend(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    # 2: Pages
+    offsets.append(len(pdf))
+    pdf.extend(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+
+    # 3: Page
+    offsets.append(len(pdf))
+    pdf.extend(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 820] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n")
+
+    # 4: Stream
+    offsets.append(len(pdf))
+    pdf.extend(f"4 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii"))
+    pdf.extend(stream_bytes)
+    pdf.extend(b"\nendstream\nendobj\n")
+
+    # 5: Font
+    offsets.append(len(pdf))
+    pdf.extend(b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n")
+
+    # xref
+    xref_offset = len(pdf)
+    pdf.extend(b"xref\n0 6\n0000000000 65535 f \n")
+    for off in offsets:
+        pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+
+    # trailer
+    pdf.extend(f"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n".encode("ascii"))
+    pdf_bytes = bytes(pdf)
+
+    if output_path:
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        with open(output_path, "wb") as f:
+            f.write(pdf_bytes)
+
+    return pdf_bytes
+
 
 def generate_invoice_pdf(order_data: dict, output_path: str = None) -> bytes:
+    """
+    Generates a pixel-perfect restaurant Tax Invoice PDF matching Data Udipi bill design.
+    Falls back gracefully to zero-dependency generator if ReportLab is missing.
+    """
+    if not HAS_REPORTLAB:
+        return _generate_pure_python_invoice_pdf(order_data, output_path=output_path)
+
+    try:
+        return _generate_reportlab_invoice_pdf(order_data, output_path=output_path)
+    except Exception as e:
+        logger.warning(f"ReportLab PDF generation encountered an error: {e}. Falling back to standard generator.")
+        return _generate_pure_python_invoice_pdf(order_data, output_path=output_path)
+
+
+def _generate_reportlab_invoice_pdf(order_data: dict, output_path: str = None) -> bytes:
     """
     Generates a pixel-perfect restaurant Tax Invoice PDF matching Data Udipi bill design.
     """
@@ -255,15 +386,19 @@ def generate_invoice_pdf(order_data: dict, output_path: str = None) -> bytes:
     qr_y = y - qr_size
 
     # Generate QR Code
-    qr_code = qr.QrCodeWidget('https://www.instagram.com/data_udipi_restaurant/')
-    qr_bounds = qr_code.getBounds()
-    qr_w = qr_bounds[2] - qr_bounds[0]
-    qr_h = qr_bounds[3] - qr_bounds[1]
+    if HAS_QR:
+        try:
+            qr_code = qr.QrCodeWidget('https://www.instagram.com/data_udipi_restaurant/')
+            qr_bounds = qr_code.getBounds()
+            qr_w = qr_bounds[2] - qr_bounds[0]
+            qr_h = qr_bounds[3] - qr_bounds[1]
 
-    d = Drawing(qr_size, qr_size, transform=[qr_size / qr_w, 0, 0, qr_size / qr_h, 0, 0])
-    d.add(qr_code)
-    from reportlab.graphics import renderPDF
-    renderPDF.draw(d, c, qr_x, qr_y)
+            d = Drawing(qr_size, qr_size, transform=[qr_size / qr_w, 0, 0, qr_size / qr_h, 0, 0])
+            d.add(qr_code)
+            from reportlab.graphics import renderPDF
+            renderPDF.draw(d, c, qr_x, qr_y)
+        except Exception:
+            pass
 
     y = qr_y - 12
     c.setFont('Helvetica-Bold', 7.5)

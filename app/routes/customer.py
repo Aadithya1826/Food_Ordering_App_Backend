@@ -790,8 +790,9 @@ def place_order(
 
         # Parse normalized order type
         backend_order_type = (payload.order_type or "DINE_IN").upper().replace(" ", "_")
-        is_dine_in = backend_order_type in ["DINE_IN", "DINE IN"]
-        is_delivery = backend_order_type == "DELIVERY"
+        is_delivery = backend_order_type in ["DELIVERY", "DELIV"] or "DELIV" in backend_order_type
+        is_dine_in = not is_delivery and (backend_order_type in ["DINE_IN", "DINE IN"] or "DINE" in backend_order_type)
+        is_takeaway = not is_delivery and not is_dine_in
 
         # STRICT RESTRICTION: Block delivery orders if customer has an active dine-in session
         if is_delivery and cust_phone:
@@ -935,6 +936,7 @@ def place_order(
             }
 
         # Table validation — ONLY for Dine-In orders
+        table = None
         if not is_dine_in:
             table_id = None
         else:
@@ -1008,36 +1010,122 @@ def place_order(
             
         payment_status = "Paid" if is_paid else "Pending"
 
-        # Build complete delivery address snapshot securely from DB
+        # Build complete delivery address snapshot securely
         delivery_snapshot = None
         valid_delivery_address_id = None
         if is_delivery:
-            if not payload.delivery_address_id:
-                raise HTTPException(status_code=400, detail="Delivery address ID is required for delivery orders")
-                
-            addr_db = db.query(CustomerAddress).filter(CustomerAddress.id == payload.delivery_address_id).first()
-            if not addr_db:
-                raise HTTPException(status_code=404, detail="Customer address not found")
-                
-            # Verify ownership if possible (assuming payload has customer identity or it's checked earlier)
-            # We trust the db address completely
             import json
-            delivery_snapshot = json.dumps({
-                "full_address": addr_db.full_address,
-                "latitude": addr_db.latitude,
-                "longitude": addr_db.longitude,
-                "contact_name": addr_db.contact_name,
-                "contact_phone": addr_db.contact_phone,
-                "delivery_instructions": addr_db.delivery_instructions or payload.delivery_instructions
-            })
-            
-            try:
-                from ..models.order import DeliveryAddress as DelivAddrModel
-                da = db.query(DelivAddrModel).filter(DelivAddrModel.id == payload.delivery_address_id).first()
-                if da:
-                    valid_delivery_address_id = da.id
-            except Exception:
-                valid_delivery_address_id = None
+            addr_db = None
+            if payload.delivery_address_id:
+                try:
+                    addr_db = db.query(CustomerAddress).filter(CustomerAddress.id == int(payload.delivery_address_id)).first()
+                except Exception:
+                    addr_db = None
+
+            snapshot_dict = None
+            if payload.delivery_address_snapshot:
+                if isinstance(payload.delivery_address_snapshot, dict):
+                    snapshot_dict = payload.delivery_address_snapshot
+                elif isinstance(payload.delivery_address_snapshot, str):
+                    try:
+                        snapshot_dict = json.loads(payload.delivery_address_snapshot)
+                    except Exception:
+                        snapshot_dict = None
+
+            full_addr_str = ""
+            if snapshot_dict:
+                full_addr_str = str(snapshot_dict.get("full_address") or snapshot_dict.get("address") or "").strip()
+            if not full_addr_str and payload.delivery_address:
+                full_addr_str = str(payload.delivery_address).strip()
+
+            contact_name = ""
+            if snapshot_dict:
+                contact_name = str(snapshot_dict.get("contact_name") or snapshot_dict.get("name") or "").strip()
+            if not contact_name and getattr(payload, "customer_name", None):
+                contact_name = str(payload.customer_name).strip()
+
+            contact_phone = ""
+            if snapshot_dict:
+                contact_phone = str(snapshot_dict.get("contact_phone") or snapshot_dict.get("phone") or "").strip()
+            if not contact_phone and cust_phone:
+                contact_phone = cust_phone
+
+            lat = None
+            if snapshot_dict and snapshot_dict.get("latitude") is not None:
+                try:
+                    lat = float(snapshot_dict.get("latitude"))
+                except (ValueError, TypeError):
+                    lat = None
+            if lat is None and payload.customer_latitude is not None:
+                try:
+                    lat = float(payload.customer_latitude)
+                except (ValueError, TypeError):
+                    lat = None
+
+            lng = None
+            if snapshot_dict and snapshot_dict.get("longitude") is not None:
+                try:
+                    lng = float(snapshot_dict.get("longitude"))
+                except (ValueError, TypeError):
+                    lng = None
+            if lng is None and payload.customer_longitude is not None:
+                try:
+                    lng = float(payload.customer_longitude)
+                except (ValueError, TypeError):
+                    lng = None
+
+            instructions = (
+                (snapshot_dict.get("delivery_instructions") or snapshot_dict.get("instructions")) if snapshot_dict
+                else payload.delivery_instructions
+            ) or ""
+
+            if addr_db:
+                valid_delivery_address_id = addr_db.id
+                delivery_snapshot = json.dumps({
+                    "full_address": addr_db.full_address or full_addr_str,
+                    "latitude": addr_db.latitude if addr_db.latitude is not None else lat,
+                    "longitude": addr_db.longitude if addr_db.longitude is not None else lng,
+                    "contact_name": addr_db.contact_name or contact_name or "Customer",
+                    "contact_phone": addr_db.contact_phone or contact_phone or cust_phone or "",
+                    "delivery_instructions": addr_db.delivery_instructions or instructions or ""
+                })
+            elif full_addr_str:
+                # Find customer record if exists
+                cust_record = None
+                if cust_phone:
+                    cust_record = db.query(Customer).filter(Customer.phone == cust_phone).first()
+
+                try:
+                    new_addr = CustomerAddress(
+                        customer_id=cust_record.id if cust_record else None,
+                        address_type="Delivery",
+                        full_address=full_addr_str,
+                        latitude=lat,
+                        longitude=lng,
+                        contact_name=contact_name or (cust_record.name if cust_record else "Customer"),
+                        contact_phone=contact_phone or cust_phone or "",
+                        delivery_instructions=instructions or None,
+                        city="Chennai",
+                        is_active=True
+                    )
+                    db.add(new_addr)
+                    db.flush()
+                    valid_delivery_address_id = new_addr.id
+                except Exception as addr_err:
+                    import logging
+                    logging.warning(f"Could not persist CustomerAddress record: {addr_err}")
+                    valid_delivery_address_id = None
+
+                delivery_snapshot = json.dumps({
+                    "full_address": full_addr_str,
+                    "latitude": lat,
+                    "longitude": lng,
+                    "contact_name": contact_name or (cust_record.name if cust_record else "Customer"),
+                    "contact_phone": contact_phone or cust_phone or "",
+                    "delivery_instructions": instructions or ""
+                })
+            else:
+                raise HTTPException(status_code=400, detail="Delivery address is required for delivery orders")
 
         clean_payment_method = "Cash" if is_delivery_cash else (payload.payment_method or "UPI")
 
@@ -1193,7 +1281,7 @@ def place_order(
             status=status,
             payment_status=payment_status,
             payment_method=clean_payment_method,
-            order_type="DELIVERY" if is_delivery else (payload.order_type if payload.order_type else "DINE_IN"),
+            order_type="DELIVERY" if is_delivery else ("TAKEAWAY" if is_takeaway else "DINE_IN"),
             is_ac=cust_order_is_ac,
             delivery_address_id=valid_delivery_address_id,
             delivery_address_snapshot=delivery_snapshot,
@@ -2810,7 +2898,7 @@ def get_public_order(
 @router.get("/api/v1/public/customers/orders")
 def get_customer_orders_by_phone(
     phone: str, 
-    restaurant_id: int = 1, 
+    restaurant_id: Optional[int] = None, 
     current_customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db)
 ):
@@ -2843,13 +2931,18 @@ def get_customer_orders_by_phone(
         Order.customer_phone == norm_curr,
     ]
 
-    orders = (
+    query = (
         db.query(Order)
         .options(joinedload(Order.items).joinedload(OrderItem.menu_item))
-        .filter(Order.restaurant_id == restaurant_id)
         .filter(or_(Order.order_source.in_(["CUSTOMER_MOBILE", "CUSTOMER_APP"]), Order.order_source.is_(None)))
         .filter(Order.customer_phone.isnot(None))
         .filter(or_(*filters))
+    )
+    if restaurant_id is not None and restaurant_id > 0:
+        query = query.filter(Order.restaurant_id == restaurant_id)
+
+    orders = (
+        query
         .order_by(Order.created_at.desc())
         .limit(50)
         .all()

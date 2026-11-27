@@ -205,12 +205,12 @@ def send_whatsapp_template_with_document(
 
     # Sequence of template payload configurations to try:
     candidate_configs = [
-        # Candidate 1: Primary template with document header + 5 body variables
+        # Candidate 1: Primary template with document header only (Meta approved structure)
+        {"name": primary_template, "components": [header_component], "desc": "approved DOCUMENT header template"},
+        # Candidate 2: Primary template with document header + 5 body variables
         {"name": primary_template, "components": [header_component, body_params_5], "desc": "with 5 body parameters"},
-        # Candidate 2: Primary template with document header only
-        {"name": primary_template, "components": [header_component], "desc": "header document only"},
         # Candidate 3: Alternative approved template name with document header only
-        {"name": "dataudipi_restaurant_customer_reciept", "components": [header_component], "desc": "fallback approved template"},
+        {"name": "data_udipi_reciept", "components": [header_component], "desc": "alternative template"},
     ]
 
     last_error = None

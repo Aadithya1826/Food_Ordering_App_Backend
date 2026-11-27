@@ -38,7 +38,7 @@ def get_live_orders(
     require_role(user, ["HOTEL_ADMIN", "SUPER_ADMIN", "WAITER", "CASHIER"])
 
     restaurant_id = resolve_restaurant_id(user, restaurant_id)
-    cutoff = datetime.utcnow() - timedelta(hours=12)
+    cutoff = datetime.utcnow() - timedelta(hours=24)
     # Strictly isolate DINE_IN:
     # Takeaway and Delivery are filtered when status == 'SERVED' (unchanged).
     # Active unpaid DINE_IN orders remain visible if they are not SERVED OR if they have newly appended pending kitchen items.
@@ -49,9 +49,9 @@ def get_live_orders(
         Order.created_at >= cutoff,
         or_(
             Order.status != "SERVED",
-            (Order.order_type.in_(["DELIVERY", "Delivery"])),
+            (Order.order_type.in_(["DELIVERY", "Delivery", "delivery"])) | (Order.delivery_status.isnot(None)),
             (
-                (Order.order_type == "DINE_IN") &
+                (Order.order_type.in_(["DINE_IN", "Dine In"])) &
                 (Order.payment_status != "Paid") &
                 Order.items.any(OrderItem.status == "PENDING")
             )
@@ -526,12 +526,18 @@ def create_pos_order(
         )
         business_time = parse_business_timestamp(raw_timestamp)
 
-        is_takeaway = (
-            not payload.table_number or 
-            payload.table_number.lower().replace(" ", "").replace("-", "") == "takeaway" or
-            (payload.order_type and payload.order_type.upper() == "TAKEAWAY")
+        is_delivery = (
+            (payload.order_type and "DELIV" in payload.order_type.upper()) or
+            (payload.table_number and payload.table_number.strip().lower() == "delivery")
         )
-        if is_takeaway:
+        is_takeaway = (
+            not is_delivery and (
+                not payload.table_number or 
+                payload.table_number.lower().replace(" ", "").replace("-", "") == "takeaway" or
+                (payload.order_type and "TAKE" in payload.order_type.upper())
+            )
+        )
+        if is_takeaway or is_delivery:
             table_id = None
         else:
             base_num = payload.table_number.replace("T-", "").replace("t-", "").strip()
@@ -559,7 +565,7 @@ def create_pos_order(
         # Cashier POS orders are strictly independent counter transactions.
         # Dine-In table sessions and bill aggregation apply ONLY to the Customer Mobile App.
         # Cashier POS orders must NEVER attach to DineInSession or aggregate/reuse sibling bills.
-        pos_order_type = payload.order_type.upper() if payload.order_type else "DINE_IN"
+        pos_order_type = "DELIVERY" if is_delivery else ("TAKEAWAY" if is_takeaway else (payload.order_type.upper() if payload.order_type else "DINE_IN"))
         dine_in_sess_id = None
 
         cust_name_clean = payload.customer_name.strip() if payload.customer_name and payload.customer_name.strip() else None
@@ -611,6 +617,7 @@ def create_pos_order(
             payment_method=payload.payment_method,
             order_type=pos_order_type,
             is_ac=order_is_ac,
+            delivery_status="RIDER_SEARCHING" if is_delivery else None,
             bill_no=assigned_bill_no,
             branch_order_id=next_branch_order_id,
             customer_name=cust_name_clean,
@@ -829,54 +836,63 @@ def send_whatsapp_bill_bundle_direct(
     payload: WhatsAppDirectBundlePayload,
     db: Session = Depends(get_db)
 ):
-    from ..services.whatsapp import send_whatsapp_invoice_bundle, format_whatsapp_bill_text
+    try:
+        from ..services.whatsapp import send_whatsapp_invoice_bundle, format_whatsapp_bill_text
 
-    order_data = payload.bill_data or {}
-    cust_phone = payload.phone or order_data.get("customerPhone") or order_data.get("customer_phone")
+        order_data = payload.bill_data or {}
+        cust_phone = payload.phone or order_data.get("customerPhone") or order_data.get("customer_phone")
 
-    # If order_id is provided and order exists in db, augment order_data with DB info
-    if payload.order_id and str(payload.order_id).isdigit():
-        db_order = db.query(Order).options(
-            joinedload(Order.items).joinedload(OrderItem.menu_item)
-        ).filter(Order.id == int(payload.order_id)).first()
-        if db_order:
-            if not cust_phone:
-                cust_phone = db_order.customer_phone
-            if not order_data.get("items"):
-                items = []
-                for it in (db_order.items or []):
-                    if (getattr(it, "status", None) or "").upper() != "CANCELLED":
-                        items.append({
-                            "name": it.menu_item.name if it.menu_item else "Item",
-                            "quantity": it.quantity,
-                            "price": float(it.price or 0.0),
-                        })
-                order_data["items"] = items
-            if not order_data.get("total_amount"):
-                order_data["total_amount"] = float(db_order.total_amount or 0.0)
-            if not order_data.get("bill_no"):
-                order_data["bill_no"] = db_order.bill_no or db_order.id
-            if not order_data.get("table_number"):
-                order_data["table_number"] = str(db_order.table_id or "")
+        # If order_id is provided and order exists in db, augment order_data with DB info
+        if payload.order_id and str(payload.order_id).isdigit():
+            db_order = db.query(Order).options(
+                joinedload(Order.items).joinedload(OrderItem.menu_item)
+            ).filter(Order.id == int(payload.order_id)).first()
+            if db_order:
+                if not cust_phone:
+                    cust_phone = db_order.customer_phone
+                if not order_data.get("items"):
+                    items = []
+                    for it in (db_order.items or []):
+                        if (getattr(it, "status", None) or "").upper() != "CANCELLED":
+                            items.append({
+                                "name": it.menu_item.name if it.menu_item else "Item",
+                                "quantity": it.quantity,
+                                "price": float(it.price or 0.0),
+                            })
+                    order_data["items"] = items
+                if not order_data.get("total_amount"):
+                    order_data["total_amount"] = float(db_order.total_amount or 0.0)
+                if not order_data.get("bill_no"):
+                    order_data["bill_no"] = db_order.bill_no or db_order.id
+                if not order_data.get("table_number"):
+                    order_data["table_number"] = str(db_order.table_id or "")
 
-    if not cust_phone:
-        raise HTTPException(status_code=400, detail="Customer phone number is required")
+        if not cust_phone:
+            return {"success": False, "error": "Customer phone number is required"}
 
-    order_data["customer_phone"] = cust_phone
-    if not order_data.get("restaurant_name"):
-        order_data["restaurant_name"] = "Data Udipi"
+        order_data["customer_phone"] = cust_phone
+        if not order_data.get("restaurant_name"):
+            order_data["restaurant_name"] = "Data Udipi"
 
-    res = send_whatsapp_invoice_bundle(order_data, phone=cust_phone)
-    return {
-        "success": res.get("success", False),
-        "phone": cust_phone,
-        "template_name": res.get("template_name"),
-        "message_id": res.get("message_id"),
-        "pdf_url": res.get("pdf_url"),
-        "filename": res.get("filename"),
-        "error": res.get("error"),
-        "bill_text": res.get("bill_text") or format_whatsapp_bill_text(order_data),
-    }
+        res = send_whatsapp_invoice_bundle(order_data, phone=cust_phone)
+        return {
+            "success": res.get("success", False),
+            "phone": cust_phone,
+            "template_name": res.get("template_name"),
+            "message_id": res.get("message_id"),
+            "pdf_url": res.get("pdf_url"),
+            "filename": res.get("filename"),
+            "error": res.get("error"),
+            "bill_text": res.get("bill_text") or format_whatsapp_bill_text(order_data),
+        }
+    except Exception as e:
+        import traceback
+        logger.error(f"WhatsApp bill bundle failed: {traceback.format_exc()}")
+        return {
+            "success": False,
+            "error": f"WhatsApp Service error: {str(e)}",
+            "phone": payload.phone if payload else None,
+        }
 
 
 class WhatsAppTestTemplatePayload(BaseModel):
@@ -885,37 +901,45 @@ class WhatsAppTestTemplatePayload(BaseModel):
 
 @router.post("/api/v1/whatsapp/test-template")
 def test_whatsapp_template_pdf(payload: WhatsAppTestTemplatePayload):
-    from ..services.whatsapp import send_whatsapp_invoice_bundle
-    cust_phone = payload.phone
-    if not cust_phone:
-        raise HTTPException(status_code=400, detail="Phone number is required")
+    try:
+        from ..services.whatsapp import send_whatsapp_invoice_bundle
+        cust_phone = payload.phone
+        if not cust_phone:
+            return {"success": False, "error": "Phone number is required"}
 
-    sample_order = {
-        "restaurant_name": "Data Udipi",
-        "table_number": "TB 1",
-        "customer_name": "Valued Guest",
-        "customer_phone": cust_phone,
-        "bill_no": "DU-TEST-001",
-        "total_amount": 75.0,
-        "subtotal": 75.0,
-        "discount": 0.0,
-        "payment_method": "Cash",
-        "items": [
-            {"name": "Masala Dosa", "quantity": 1, "price": 50.0},
-            {"name": "Filter Coffee", "quantity": 1, "price": 25.0}
-        ]
-    }
+        sample_order = {
+            "restaurant_name": "Data Udipi",
+            "table_number": "TB 1",
+            "customer_name": "Valued Guest",
+            "customer_phone": cust_phone,
+            "bill_no": "DU-TEST-001",
+            "total_amount": 75.0,
+            "subtotal": 75.0,
+            "discount": 0.0,
+            "payment_method": "Cash",
+            "items": [
+                {"name": "Masala Dosa", "quantity": 1, "price": 50.0},
+                {"name": "Filter Coffee", "quantity": 1, "price": 25.0}
+            ]
+        }
 
-    res = send_whatsapp_invoice_bundle(sample_order, phone=cust_phone)
-    return {
-        "success": res.get("success", False),
-        "phone": cust_phone,
-        "template_name": res.get("template_name"),
-        "message_id": res.get("message_id"),
-        "pdf_url": res.get("pdf_url"),
-        "filename": res.get("filename"),
-        "error": res.get("error"),
-    }
+        res = send_whatsapp_invoice_bundle(sample_order, phone=cust_phone)
+        return {
+            "success": res.get("success", False),
+            "phone": cust_phone,
+            "template_name": res.get("template_name"),
+            "message_id": res.get("message_id"),
+            "pdf_url": res.get("pdf_url"),
+            "filename": res.get("filename"),
+            "error": res.get("error"),
+        }
+    except Exception as e:
+        import traceback
+        logger.error(f"WhatsApp test template failed: {traceback.format_exc()}")
+        return {
+            "success": False,
+            "error": f"WhatsApp Test error: {str(e)}",
+        }
 
 
 # ============================================================================

@@ -15,4 +15,5 @@ azure-ai-documentintelligence==1.0.2
 azure-core==1.30.2
 python-multipart==0.0.9
 gTTS==2.5.4
-edge-tts==6.1.12
+edge-tts==6.1.12reportlab==4.2.5
+qrcode==8.0
