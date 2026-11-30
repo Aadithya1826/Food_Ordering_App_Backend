@@ -204,6 +204,19 @@ def send_whatsapp_template_with_document(
         total_amount = f"{raw_tot:.2f}"
         payment_mode = str(order_data.get("payment_method") or "CASH").upper()
 
+    # Format date for {{2}} (e.g. 30/11/2026)
+    date_val = order_data.get("date") or order_data.get("date_str") if order_data else None
+    if isinstance(date_val, datetime.datetime):
+        date_display = date_val.strftime("%d/%m/%Y")
+    elif date_val and isinstance(date_val, str) and len(date_val) >= 8:
+        try:
+            dt = datetime.datetime.fromisoformat(date_val.replace("Z", "+00:00"))
+            date_display = dt.strftime("%d/%m/%Y")
+        except Exception:
+            date_display = date_val[:10]
+    else:
+        date_display = datetime.datetime.now().strftime("%d/%m/%Y")
+
     header_component = {
         "type": "header",
         "parameters": [
@@ -217,25 +230,36 @@ def send_whatsapp_template_with_document(
         ]
     }
 
+    body_params_3 = {
+        "type": "body",
+        "parameters": [
+            {"type": "text", "text": str(bill_no)},
+            {"type": "text", "text": str(date_display)},
+            {"type": "text", "text": str(total_amount)},
+        ]
+    }
+
     body_params_5 = {
         "type": "body",
         "parameters": [
             {"type": "text", "text": cust_name},
-            {"type": "text", "text": bill_no},
-            {"type": "text", "text": table_no},
-            {"type": "text", "text": total_amount},
+            {"type": "text", "text": str(bill_no)},
+            {"type": "text", "text": str(table_no)},
+            {"type": "text", "text": str(total_amount)},
             {"type": "text", "text": payment_mode},
         ]
     }
 
     # Sequence of template payload configurations to try:
     candidate_configs = [
-        # Candidate 1: Primary template with document header only (Meta approved structure)
-        {"name": primary_template, "components": [header_component], "desc": "approved DOCUMENT header template"},
+        # Candidate 1: Primary template with document header + 3 dynamic body parameters (bill_no, date, amount)
+        {"name": primary_template, "components": [header_component, body_params_3], "desc": "approved template with 3 dynamic body variables (bill_no, date, amount)"},
         # Candidate 2: Primary template with document header + 5 body variables
         {"name": primary_template, "components": [header_component, body_params_5], "desc": "with 5 body parameters"},
-        # Candidate 3: Alternative approved template name with document header only
-        {"name": "data_udipi_reciept", "components": [header_component], "desc": "alternative template"},
+        # Candidate 3: Alternative template name with 3 parameters
+        {"name": "data_udipi_bill", "components": [header_component, body_params_3], "desc": "alternative template with 3 parameters"},
+        # Candidate 4: Document header only fallback
+        {"name": primary_template, "components": [header_component], "desc": "header only fallback"},
     ]
 
     last_error = None
@@ -309,6 +333,43 @@ def send_whatsapp_template_with_document(
     }
 
 
+def send_whatsapp_text_message(phone: str, text: str, token: str = None, phone_number_id: str = None) -> dict:
+    effective_token = token or os.getenv("WHATSAPP_API_TOKEN") or os.getenv("WHATSAPP_ACCESS_TOKEN") or DEFAULT_TOKEN
+    effective_phone_id = phone_number_id or os.getenv("WHATSAPP_PHONE_NUMBER_ID") or DEFAULT_PHONE_NUMBER_ID
+    normalized_phone = normalize_whatsapp_phone(phone)
+    if not normalized_phone or len(normalized_phone) < 10:
+        return {"success": False, "error": "Invalid customer phone number"}
+
+    url = f"https://graph.facebook.com/v21.0/{effective_phone_id}/messages"
+    payload = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": normalized_phone,
+        "type": "text",
+        "text": {
+            "preview_url": False,
+            "body": text
+        }
+    }
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {effective_token}",
+                "Content-Type": "application/json"
+            },
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            res_data = json.loads(r.read().decode("utf-8"))
+            msg_id = res_data.get("messages", [{}])[0].get("id")
+            return {"success": True, "message_id": msg_id}
+    except Exception as e:
+        logger.warning(f"Companion text message skipped/failed: {e}")
+        return {"success": False, "error": str(e)}
+
+
 def send_whatsapp_invoice_bundle(order_data: dict, phone: str = None, token: str = None, phone_number_id: str = None) -> dict:
     """
     Main Automated WhatsApp Bill Flow:
@@ -362,6 +423,19 @@ def send_whatsapp_invoice_bundle(order_data: dict, phone: str = None, token: str
         order_data=clean_order
     )
 
+    bill_text = format_whatsapp_bill_text(clean_order)
+    # If template succeeded, also dispatch the companion itemized bill text
+    if template_res.get("success"):
+        try:
+            send_whatsapp_text_message(
+                phone=normalized_phone,
+                text=bill_text,
+                token=token,
+                phone_number_id=phone_number_id
+            )
+        except Exception as _txt_err:
+            logger.warning(f"Companion text bill failed: {_txt_err}")
+
     return {
         "success": template_res.get("success", False),
         "phone": normalized_phone,
@@ -372,5 +446,5 @@ def send_whatsapp_invoice_bundle(order_data: dict, phone: str = None, token: str
         "is_token_expired": template_res.get("is_token_expired", False),
         "pdf_url": f"/static/invoices/{filename}",
         "filename": filename,
-        "bill_text": format_whatsapp_bill_text(clean_order),
+        "bill_text": bill_text,
     }
