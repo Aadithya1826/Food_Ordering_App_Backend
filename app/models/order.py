@@ -1,7 +1,7 @@
 # pyrefly: ignore [missing-import]
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Boolean
+from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Boolean, cast
 # pyrefly: ignore [missing-import]
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, foreign
 from ..db import Base
 from datetime import datetime
 import enum
@@ -19,7 +19,7 @@ class Order(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     restaurant_id = Column(Integer, index=True, nullable=True)
-    table_id = Column(Integer, ForeignKey("tables.id"), index=True)
+    table_id = Column(String, index=True, nullable=True)
     user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=True)
     status = Column(String, index=True, nullable=True)
     payment_method = Column(String, nullable=True)
@@ -55,7 +55,12 @@ class Order(Base):
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
-    table = relationship("Table", back_populates="orders")
+    table = relationship(
+        "Table",
+        primaryjoin="foreign(Order.table_id) == cast(Table.id, String)",
+        back_populates="orders",
+        viewonly=True
+    )
     items = relationship("OrderItem", back_populates="order")
     dine_in_session = relationship("DineInSession", back_populates="orders")
 

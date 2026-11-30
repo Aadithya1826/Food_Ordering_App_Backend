@@ -1499,10 +1499,16 @@ def settle_order_payment(order_id: str, payload: SettlePaymentPayload, db: Sessi
         # Release table
         table_num = None
         if order.table_id:
-            table = db.query(Table).filter(Table.id == order.table_id).first()
-            if table:
-                table.status = "Vacant"
-                table_num = table.table_number
+            from ..utils.table_refs import parse_numeric_table_id
+            parsed_tid = parse_numeric_table_id(order.table_id)
+            if parsed_tid:
+                table = db.query(Table).filter(Table.id == parsed_tid).first()
+                if table:
+                    table.status = "Vacant"
+                    table_num = table.table_number
+            elif order.table:
+                order.table.status = "Vacant"
+                table_num = order.table.table_number
 
         # ── Loyalty auto-credit (backend-only, idempotent) ──────────────────
         try:

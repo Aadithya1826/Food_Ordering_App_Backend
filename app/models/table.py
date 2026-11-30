@@ -1,7 +1,7 @@
 # pyrefly: ignore [missing-import]
-from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, UniqueConstraint
+from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, UniqueConstraint, cast
 # pyrefly: ignore [missing-import]
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, foreign
 from ..db import Base
 from datetime import datetime
 
@@ -17,7 +17,12 @@ class Table(Base):
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     
-    orders = relationship("Order", back_populates="table")
+    orders = relationship(
+        "Order",
+        primaryjoin="cast(Table.id, String) == foreign(Order.table_id)",
+        back_populates="table",
+        viewonly=True
+    )
 
     __table_args__ = (
         UniqueConstraint('restaurant_id', 'table_number', name='uix_restaurant_table'),

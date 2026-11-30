@@ -7,6 +7,8 @@ from sqlalchemy import or_, func
 # pyrefly: ignore [missing-import]
 from sqlalchemy.exc import IntegrityError
 import os
+import logging
+import traceback
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Any, Union
 # pyrefly: ignore [missing-import]
@@ -17,7 +19,9 @@ from ..models.restaurant import Restaurant
 from ..schemas.order import OrderStatusUpdate, OrderPaymentStatusUpdate
 from ..utils.dependencies import get_current_user
 from ..utils.roles import require_role, resolve_restaurant_id, require_restaurant_access
-from ..utils.table_refs import build_table_number_map, resolve_order_table_number
+from ..utils.table_refs import build_table_number_map, resolve_order_table_number, parse_numeric_table_id
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -213,9 +217,11 @@ def update_status(
                 session_is_active = True
                 
         if not session_is_active:
-            table = db.query(Table).filter(Table.id == order.table_id).first()
-            if table:
-                table.status = "Vacant"
+            parsed_tid = parse_numeric_table_id(order.table_id)
+            if parsed_tid:
+                table = db.query(Table).filter(Table.id == parsed_tid).first()
+                if table:
+                    table.status = "Vacant"
             
     db.commit()
 
@@ -244,9 +250,11 @@ def update_payment_status(
     # Optional: if paid, sometimes we also consider it completed/released
     if data.payment_status.lower() == "paid" and order.status == "COMPLETED" and order.table_id:
         from ..models.table import Table
-        table = db.query(Table).filter(Table.id == order.table_id).first()
-        if table:
-            table.status = "Vacant"
+        parsed_tid = parse_numeric_table_id(order.table_id)
+        if parsed_tid:
+            table = db.query(Table).filter(Table.id == parsed_tid).first()
+            if table:
+                table.status = "Vacant"
 
     db.commit()
 
@@ -490,9 +498,13 @@ def create_pos_order(
             if existing_order:
                 table_number = None
                 if existing_order.table_id:
-                    t = db.query(Table).filter(Table.id == existing_order.table_id).first()
-                    if t:
-                        table_number = t.table_number
+                    parsed_tid = parse_numeric_table_id(existing_order.table_id)
+                    if parsed_tid:
+                        t = db.query(Table).filter(Table.id == parsed_tid).first()
+                        if t:
+                            table_number = t.table_number
+                    elif str(existing_order.table_id).strip():
+                        table_number = str(existing_order.table_id).strip()
 
                 return {
                     "orderId": existing_order.id,
@@ -646,9 +658,13 @@ def create_pos_order(
                 if existing_order:
                     table_number = None
                     if existing_order.table_id:
-                        t = db.query(Table).filter(Table.id == existing_order.table_id).first()
-                        if t:
-                            table_number = t.table_number
+                        parsed_tid = parse_numeric_table_id(existing_order.table_id)
+                        if parsed_tid:
+                            t = db.query(Table).filter(Table.id == parsed_tid).first()
+                            if t:
+                                table_number = t.table_number
+                        elif str(existing_order.table_id).strip():
+                            table_number = str(existing_order.table_id).strip()
                     return {
                         "orderId": existing_order.id,
                         "id": existing_order.id,
@@ -870,7 +886,15 @@ def send_whatsapp_bill_bundle_direct(
                 if db_order.table and db_order.table.table_number:
                     order_data["table_number"] = db_order.table.table_number
                 elif not order_data.get("table_number") and db_order.table_id:
-                    order_data["table_number"] = str(db_order.table_id)
+                    parsed_tid = parse_numeric_table_id(db_order.table_id)
+                    if parsed_tid:
+                        t_rec = db.query(Table).filter(Table.id == parsed_tid).first()
+                        if t_rec and t_rec.table_number:
+                            order_data["table_number"] = t_rec.table_number
+                        else:
+                            order_data["table_number"] = str(db_order.table_id)
+                    else:
+                        order_data["table_number"] = str(db_order.table_id)
 
         if not cust_phone:
             return {"success": False, "error": "Customer phone number is required"}
