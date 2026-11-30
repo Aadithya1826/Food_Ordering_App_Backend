@@ -845,7 +845,8 @@ def send_whatsapp_bill_bundle_direct(
         # If order_id is provided and order exists in db, augment order_data with DB info
         if payload.order_id and str(payload.order_id).isdigit():
             db_order = db.query(Order).options(
-                joinedload(Order.items).joinedload(OrderItem.menu_item)
+                joinedload(Order.items).joinedload(OrderItem.menu_item),
+                joinedload(Order.table)
             ).filter(Order.id == int(payload.order_id)).first()
             if db_order:
                 if not cust_phone:
@@ -862,10 +863,14 @@ def send_whatsapp_bill_bundle_direct(
                     order_data["items"] = items
                 if not order_data.get("total_amount"):
                     order_data["total_amount"] = float(db_order.total_amount or 0.0)
-                if not order_data.get("bill_no"):
-                    order_data["bill_no"] = db_order.bill_no or db_order.id
-                if not order_data.get("table_number"):
-                    order_data["table_number"] = str(db_order.table_id or "")
+                if db_order.bill_no:
+                    order_data["bill_no"] = str(db_order.bill_no)
+                elif not order_data.get("bill_no"):
+                    order_data["bill_no"] = str(db_order.id)
+                if db_order.table and db_order.table.table_number:
+                    order_data["table_number"] = db_order.table.table_number
+                elif not order_data.get("table_number") and db_order.table_id:
+                    order_data["table_number"] = str(db_order.table_id)
 
         if not cust_phone:
             return {"success": False, "error": "Customer phone number is required"}
@@ -909,10 +914,10 @@ def test_whatsapp_template_pdf(payload: WhatsAppTestTemplatePayload):
 
         sample_order = {
             "restaurant_name": "Data Udipi",
-            "table_number": "TB 1",
+            "table_number": "1",
             "customer_name": "Valued Guest",
             "customer_phone": cust_phone,
-            "bill_no": "DU-TEST-001",
+            "bill_no": "1001",
             "total_amount": 75.0,
             "subtotal": 75.0,
             "discount": 0.0,

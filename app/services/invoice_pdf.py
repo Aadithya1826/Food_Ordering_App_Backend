@@ -1,9 +1,54 @@
 import os
 import io
+import re
 import datetime
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def normalize_order_dict(data: dict) -> dict:
+    """
+    Normalizes dictionary keys so both camelCase (from frontend JS)
+    and snake_case (from backend models) work seamlessly.
+    """
+    if not isinstance(data, dict):
+        return {}
+    d = dict(data)
+    mappings = {
+        'table_number': ['tableNumber', 'table_no', 'tableNo', 'table'],
+        'bill_no': ['billNo', 'bill_number', 'billNumber', 'order_id', 'orderId'],
+        'customer_name': ['customerName', 'name'],
+        'customer_phone': ['customerPhone', 'phone'],
+        'total_amount': ['totalAmount', 'total', 'amount'],
+        'subtotal': ['subtotalAmount', 'sub_total'],
+        'payment_method': ['paymentMethod', 'payment_mode', 'paymentMode', 'method'],
+        'date_str': ['dateStr', 'date', 'order_date'],
+        'restaurant_name': ['restaurantName', 'restaurant'],
+    }
+    for target_key, src_keys in mappings.items():
+        if d.get(target_key) is None or str(d.get(target_key)).strip() == '':
+            for sk in src_keys:
+                if d.get(sk) is not None and str(d.get(sk)).strip() != '':
+                    d[target_key] = d[sk]
+                    break
+    return d
+
+
+def format_table_number(tbl: str) -> str:
+    """
+    Cleans and standardizes table number representation.
+    e.g. 'TB 1', 'Table TB 1', 'Table 1', 'T-01' -> '1'
+    """
+    if not tbl:
+        return "1"
+    tbl_str = str(tbl).strip()
+    tbl_clean = re.sub(r'^(table\s*tb|table\s*t|table|tb|t)[\s\-_#]*', '', tbl_str, flags=re.IGNORECASE).strip()
+    if tbl_clean:
+        if tbl_clean.isdigit():
+            return str(int(tbl_clean))
+        return tbl_clean
+    return tbl_str
 
 try:
     from reportlab.lib.pagesizes import portrait
@@ -29,12 +74,12 @@ def _generate_pure_python_invoice_pdf(order_data: dict, output_path: str = None)
     """
     rest_name = (order_data.get('restaurant_name') or 'DATA UDIPI').upper()
     bill_no = str(order_data.get('bill_no') or order_data.get('order_id') or 'BILL')
-    table_no = str(order_data.get('table_number') or 'Dine-In')
+    raw_tbl = str(order_data.get('table_number') or '1')
+    table_no = format_table_number(raw_tbl)
     cust_phone = str(order_data.get('customer_phone') or '')
     cust_name = str(order_data.get('customer_name') or 'Customer')
     total_amount = float(order_data.get('total_amount') or 0.0)
     subtotal = float(order_data.get('subtotal') or total_amount)
-    discount = float(order_data.get('discount') or 0.0)
     payment_method = str(order_data.get('payment_method') or 'Cash').upper()
     date_str = str(order_data.get('date_str') or datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
     items = order_data.get('items') or [{'name': 'Dine-In Order', 'quantity': 1, 'price': total_amount}]
@@ -46,9 +91,9 @@ def _generate_pure_python_invoice_pdf(order_data: dict, output_path: str = None)
         "  MGR Nagar, Nesapakkam, Chennai - 600078",
         "          GSTIN: 29AAACT1836J1ZC",
         "========================================",
-        f"Invoice No : {bill_no}",
+        f"Table No   : {table_no}",
+        f"Bill No    : {bill_no}",
         f"Date       : {date_str}",
-        f"Table      : {table_no}",
         f"Customer   : {cust_name} ({cust_phone})",
         "----------------------------------------",
         "ITEMS ORDERED:",
@@ -62,7 +107,6 @@ def _generate_pure_python_invoice_pdf(order_data: dict, output_path: str = None)
     lines.extend([
         "----------------------------------------",
         f"Gross Total     : Rs {subtotal:.2f}",
-        f"Discount        : Rs {discount:.2f}",
         f"TOTAL AMOUNT    : Rs {total_amount:.2f}",
         "----------------------------------------",
         f"Payment Mode    : {payment_method} (PAID)",
@@ -128,14 +172,15 @@ def generate_invoice_pdf(order_data: dict, output_path: str = None) -> bytes:
     Generates a pixel-perfect restaurant Tax Invoice PDF matching Data Udipi bill design.
     Falls back gracefully to zero-dependency generator if ReportLab is missing.
     """
+    clean_data = normalize_order_dict(order_data)
     if not HAS_REPORTLAB:
-        return _generate_pure_python_invoice_pdf(order_data, output_path=output_path)
+        return _generate_pure_python_invoice_pdf(clean_data, output_path=output_path)
 
     try:
-        return _generate_reportlab_invoice_pdf(order_data, output_path=output_path)
+        return _generate_reportlab_invoice_pdf(clean_data, output_path=output_path)
     except Exception as e:
         logger.warning(f"ReportLab PDF generation encountered an error: {e}. Falling back to standard generator.")
-        return _generate_pure_python_invoice_pdf(order_data, output_path=output_path)
+        return _generate_pure_python_invoice_pdf(clean_data, output_path=output_path)
 
 
 def _generate_reportlab_invoice_pdf(order_data: dict, output_path: str = None) -> bytes:
@@ -235,43 +280,42 @@ def _generate_reportlab_invoice_pdf(order_data: dict, output_path: str = None) -
     y -= 12
 
     # 5. Metadata Row
-    bill_no = str(order_data.get('bill_no') or order_data.get('order_id') or 'DU104-1001')
-    if not bill_no.startswith('DU'):
-        bill_no = f"DU104-{bill_no}"
+    raw_bill = str(order_data.get('bill_no') or order_data.get('order_id') or '1').strip()
+    bill_no = raw_bill
     
     date_str = order_data.get('date_str') or datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    counter_tbl = str(order_data.get('table_number') or '4')
-    if not counter_tbl.upper().startswith('T') and counter_tbl.isdigit():
-        counter_tbl = f"Table {counter_tbl}"
-    cust_phone = str(order_data.get('customer_phone') or '9840810585')
-    clean_phone = ''.join(filter(str.isdigit, cust_phone))[-10:] if cust_phone else '9840810585'
+    raw_table = str(order_data.get('table_number') or '1')
+    clean_table = format_table_number(raw_table)
+    cust_name = str(order_data.get('customer_name') or 'Customer').strip()
+    cust_phone = str(order_data.get('customer_phone') or '')
+    clean_phone = ''.join(filter(str.isdigit, cust_phone))[-10:] if cust_phone else ''
 
     margin = 14
     content_w = page_width - (margin * 2)
 
-    c.setFont('Helvetica-Bold', 6.5)
-    c.drawString(margin, y, "INVOICE NO :")
-    c.setFont('Helvetica', 6.5)
-    c.drawString(margin + 48, y, bill_no)
+    c.setFont('Helvetica-Bold', 7)
+    c.drawString(margin, y, "TABLE NO :")
+    c.setFont('Helvetica', 7)
+    c.drawString(margin + 48, y, clean_table)
     c.drawRightString(page_width - margin, y, date_str)
     y -= 9
 
-    c.setFont('Helvetica-Bold', 6.5)
-    c.drawString(margin, y, "COUNTER / TBL :")
-    c.setFont('Helvetica', 6.5)
-    c.drawString(margin + 58, y, counter_tbl)
+    c.setFont('Helvetica-Bold', 7)
+    c.drawString(margin, y, "BILL NO :")
+    c.setFont('Helvetica', 7)
+    c.drawString(margin + 48, y, bill_no)
     y -= 9
 
     c.setFont('Helvetica-Bold', 6.5)
     c.drawString(margin, y, "CUSTOMER :")
     c.setFont('Helvetica', 6.5)
-    c.drawString(margin + 48, y, str(order_data.get('customer_name') or 'REGISTERED'))
+    c.drawString(margin + 48, y, cust_name)
     y -= 9
 
     c.setFont('Helvetica-Bold', 6.5)
     c.drawString(margin, y, "MOBILE NO :")
     c.setFont('Helvetica', 6.5)
-    c.drawString(margin + 48, y, clean_phone)
+    c.drawString(margin + 48, y, clean_phone if clean_phone else '-')
     y -= 10
 
     # Dotted line
@@ -324,16 +368,13 @@ def _generate_reportlab_invoice_pdf(order_data: dict, output_path: str = None) -
 
     # 8. Totals Section
     subtotal = float(order_data.get('subtotal') or total_amount)
-    discount = float(order_data.get('discount') or 0.0)
 
     c.setFont('Helvetica-Bold', 7)
     c.drawString(margin, y, "GROSS TOTAL :")
     c.drawRightString(page_width - margin, y, f"₹{subtotal:.2f}")
-    y -= 9
+    y -= 10
 
-    c.drawString(margin, y, "DISCOUNT TOTAL :")
-    c.drawRightString(page_width - margin, y, f"₹{discount:.2f}")
-    y -= 9
+    # DISCOUNT TOTAL is removed as requested by user
 
     c.setFont('Helvetica-Bold', 7.5)
     c.drawString(margin, y, "TOTAL INVOICE AMOUNT :")
@@ -349,11 +390,9 @@ def _generate_reportlab_invoice_pdf(order_data: dict, output_path: str = None) -
     c.setFont('Helvetica-Bold', 7)
     c.drawString(margin, y, pay_method)
     c.drawRightString(page_width - margin, y, f"₹{total_amount:.2f}")
-    y -= 9
-
-    c.drawString(margin, y, "TOTAL RECEIVED AMOUNT :")
-    c.drawRightString(page_width - margin, y, f"₹{total_amount:.2f}")
     y -= 12
+
+    # TOTAL RECEIVED AMOUNT is removed as requested by user
 
     c.setFont('Helvetica', 6.5)
     c.drawString(margin, y, f"NO OF ITEMS : {len(items):02d}")

@@ -1,10 +1,11 @@
 import os
 import re
+import datetime
 import urllib.request
 import json
 import logging
 from dotenv import load_dotenv
-from .invoice_pdf import generate_invoice_pdf
+from .invoice_pdf import generate_invoice_pdf, format_table_number, normalize_order_dict
 
 # Ensure environment variables are loaded
 load_dotenv()
@@ -31,13 +32,29 @@ def normalize_whatsapp_phone(phone: str, default_country: str = "91") -> str:
 
 
 def format_whatsapp_bill_text(order_data: dict) -> str:
+    order_data = normalize_order_dict(order_data)
     rest_name = (order_data.get("restaurant_name") or "DATA UDIPI").upper()
     tbl = order_data.get("table_number") or ""
+    cust_name = str(order_data.get("customer_name") or "").strip()
     cust_phone = order_data.get("customer_phone") or ""
-    bill_no = order_data.get("bill_no") or order_data.get("order_id") or ""
+    bill_no = str(order_data.get("bill_no") or order_data.get("order_id") or "").strip()
     total_amount = float(order_data.get("total_amount") or 0.0)
+    subtotal = float(order_data.get("subtotal") or total_amount)
     payment_method = (order_data.get("payment_method") or "Cash").upper()
     items = order_data.get("items") or []
+
+    # Date formatting
+    date_val = order_data.get("date") or order_data.get("date_str")
+    if isinstance(date_val, datetime.datetime):
+        date_str = date_val.strftime("%d %b %Y, %I:%M %p")
+    elif date_val and isinstance(date_val, str) and len(date_val) >= 10:
+        try:
+            dt = datetime.datetime.fromisoformat(date_val.replace("Z", "+00:00"))
+            date_str = dt.strftime("%d %b %Y, %I:%M %p")
+        except Exception:
+            date_str = date_val
+    else:
+        date_str = datetime.datetime.now().strftime("%d %b %Y, %I:%M %p")
 
     lines = [
         f"🧾 *{rest_name}*",
@@ -45,13 +62,18 @@ def format_whatsapp_bill_text(order_data: dict) -> str:
         "━━━━━━━━━━━━━━━━━━━━",
     ]
     if tbl:
-        tbl_label = tbl if str(tbl).upper().startswith("T") else f"Table {tbl}"
-        lines.append(f"🍽️ *Table:* {tbl_label}")
+        clean_tbl = format_table_number(tbl)
+        lines.append(f"🍽️ *Table:* {clean_tbl}")
     if cust_phone:
         clean_p = re.sub(r"\D", "", str(cust_phone))[-10:]
-        lines.append(f"👤 *Customer:* +91 {clean_p}")
+        if cust_name:
+            lines.append(f"👤 *Customer:* {cust_name} (+91 {clean_p})")
+        else:
+            lines.append(f"👤 *Customer:* +91 {clean_p}")
+    lines.append(f"📅 *Date:* {date_str}")
     if bill_no:
-        lines.append(f"🔢 *Bill No:* #{bill_no}")
+        clean_b = bill_no.replace('#', '')
+        lines.append(f"🔢 *Bill No:* #{clean_b}")
     lines.append(f"💳 *Payment:* {payment_method} (PAID ✅)")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append("*ITEMS ORDERED:*")
@@ -63,9 +85,12 @@ def format_whatsapp_bill_text(order_data: dict) -> str:
         lines.append(f"• {qty}× {name} — ₹{price * qty:.2f}")
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append(f"*Subtotal:* ₹{subtotal:.2f}")
+    lines.append(f"*Taxes & Charges (0%):* ₹0.00")
     lines.append(f"*TOTAL PAID:* *₹{total_amount:.2f}*")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("🙏 *Thank you for dining with us at Data Udipi!*")
+    lines.append("🙏 *Thank you for dining with us!*")
+    lines.append(f"Please visit {rest_name} again soon.")
 
     return "\n".join(lines)
 
@@ -163,18 +188,18 @@ def send_whatsapp_template_with_document(
     # Extract dynamic parameters if order_data is provided
     cust_name = "Valued Customer"
     bill_no = "BILL"
-    table_no = "Dine-In"
+    table_no = "1"
     total_amount = "0.00"
     payment_mode = "CASH"
 
     if order_data:
-        cust_name = str(order_data.get("customer_name") or "Valued Customer")
-        raw_bill = str(order_data.get("bill_no") or order_data.get("order_id") or "")
+        cust_name = str(order_data.get("customer_name") or "Valued Customer").strip()
+        raw_bill = str(order_data.get("bill_no") or order_data.get("order_id") or "").strip()
         if raw_bill:
-            bill_no = raw_bill
+            bill_no = raw_bill.replace('#', '')
         raw_tbl = str(order_data.get("table_number") or "")
         if raw_tbl:
-            table_no = raw_tbl if raw_tbl.upper().startswith("T") else f"Table {raw_tbl}"
+            table_no = format_table_number(raw_tbl)
         raw_tot = float(order_data.get("total_amount") or 0.0)
         total_amount = f"{raw_tot:.2f}"
         payment_mode = str(order_data.get("payment_method") or "CASH").upper()
@@ -294,12 +319,13 @@ def send_whatsapp_invoice_bundle(order_data: dict, phone: str = None, token: str
        with the PDF attached directly in its DOCUMENT header.
     5. Returns delivery tracking info and PDF access URL.
     """
-    target_phone = phone or order_data.get("customer_phone")
+    clean_order = normalize_order_dict(order_data)
+    target_phone = phone or clean_order.get("customer_phone")
     normalized_phone = normalize_whatsapp_phone(target_phone)
     if not normalized_phone or len(normalized_phone) < 10:
         return {"success": False, "error": "Invalid customer phone number for WhatsApp billing"}
 
-    bill_no = str(order_data.get("bill_no") or order_data.get("order_id") or "BILL")
+    bill_no = str(clean_order.get("bill_no") or clean_order.get("order_id") or "BILL")
     clean_bill_no = re.sub(r'[^A-Za-z0-9_-]', '_', bill_no)
     filename = f"Data_Udipi_Invoice_{clean_bill_no}.pdf"
 
@@ -309,7 +335,7 @@ def send_whatsapp_invoice_bundle(order_data: dict, phone: str = None, token: str
     pdf_path = os.path.join(static_dir, filename)
 
     # 1. Generate final PDF
-    pdf_bytes = generate_invoice_pdf(order_data, output_path=pdf_path)
+    pdf_bytes = generate_invoice_pdf(clean_order, output_path=pdf_path)
 
     # 2. Upload PDF to Meta Media API
     upload_res = upload_whatsapp_media(pdf_bytes, filename=filename, token=token, phone_number_id=phone_number_id)
@@ -333,7 +359,7 @@ def send_whatsapp_invoice_bundle(order_data: dict, phone: str = None, token: str
         template_name=DEFAULT_TEMPLATE_NAME,
         token=token,
         phone_number_id=phone_number_id,
-        order_data=order_data
+        order_data=clean_order
     )
 
     return {
@@ -346,5 +372,5 @@ def send_whatsapp_invoice_bundle(order_data: dict, phone: str = None, token: str
         "is_token_expired": template_res.get("is_token_expired", False),
         "pdf_url": f"/static/invoices/{filename}",
         "filename": filename,
-        "bill_text": format_whatsapp_bill_text(order_data),
+        "bill_text": format_whatsapp_bill_text(clean_order),
     }
